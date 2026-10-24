@@ -1727,6 +1727,13 @@ code {
   cursor: progress;
 }
 
+.forgot-link {
+  align-self: flex-end;
+  margin-top: -6px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
 .welcome-notice {
   margin: 18px 0 0;
   color: var(--ink-soft);
