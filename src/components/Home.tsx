@@ -5,7 +5,9 @@ import { useNotes } from '../hooks/useNotes'
 import type { Theme } from '../hooks/useTheme'
 import type { Person } from '../lib/collab'
 import { countDone, emptyDoc, isBlank, plainText, toggleTaskAt, withoutDone } from '../lib/doc'
+import { exportNotes } from '../lib/export'
 import { uuid } from '../lib/id'
+import type { Keyring } from '../lib/keyring'
 import { clearOffline } from '../lib/offline'
 import { supabase } from '../lib/supabase'
 import type { Note, NoteDraft, NoteMode, Space } from '../lib/types'
@@ -100,12 +102,12 @@ function remember(key: string, value: string) {
   }
 }
 
-export function Home({ user, theme, onToggleTheme }: { user: User; theme: Theme; onToggleTheme: () => void }) {
+export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyring: Keyring; theme: Theme; onToggleTheme: () => void }) {
   const [toast, setToast] = useState<ToastData | null>(null)
   const say = useCallback((message: string, action?: ToastData['action']) => setToast({ id: Date.now(), message, action }), [])
   const clearToast = useCallback(() => setToast(null), [])
 
-  const store = useNotes(user.id, say)
+  const store = useNotes(user.id, keyring, say)
   const { notes, labels, friends } = store
 
   // Online saves land in a blink; only mention syncing when it's taking a while.
@@ -135,6 +137,12 @@ export function Home({ user, theme, onToggleTheme }: { user: User; theme: Theme;
     const { error } = await supabase.auth.signOut()
     if (error) return say('Couldn’t sign out. Check your connection.')
     clearOffline(user.id).catch(console.error)
+  }
+
+  const exportAll = () => {
+    if (store.loading) return say('Your notes are still loading. Try again in a moment.')
+    const n = exportNotes({ notes, labels, user, nameOf })
+    say(`Exported ${n === 1 ? '1 note' : `${n} notes`}. The file isn’t encrypted, so keep it somewhere safe.`)
   }
 
   const [query, setQuery] = useState('')
@@ -475,6 +483,7 @@ export function Home({ user, theme, onToggleTheme }: { user: User; theme: Theme;
         open={drawerOpen}
         requests={requests.length}
         onOpenFriends={() => setFriendsOpen(true)}
+        onExport={exportAll}
         onSelect={setLabelFilter}
         onCreate={name => store.createLabel(name, space)}
         onRename={store.renameLabel}

@@ -115,6 +115,13 @@ export const CheckIcon = (p: IconProps) => (
   </Svg>
 )
 
+export const DownloadIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 4.2c.1 3.9 0 7.8-.1 11.6M7.6 11.6l4.3 4.4 4.5-4.4" />
+    <path d="M4.8 19.4c4.8-.2 9.6-.2 14.4 0" />
+  </Svg>
+)
+
 export const PeopleIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="M9.2 4.6c1.9 0 3.3 1.5 3.3 3.3 0 1.9-1.5 3.4-3.3 3.4-1.9 0-3.3-1.5-3.3-3.4 0-1.8 1.4-3.3 3.3-3.3z" />

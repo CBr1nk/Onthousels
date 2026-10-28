@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { isAuthRetryableFetchError, type Session, type User } from '@supabase/supabase-js'
 import { Home } from './components/Home'
+import { KeyGate } from './components/Keys'
 import { Login, SetPassword, SetupNeeded } from './components/Login'
 import { useTheme } from './hooks/useTheme'
 import { recallUser, rememberUser } from './lib/offline'
@@ -40,7 +41,11 @@ export default function App() {
   const user = session?.user ?? offlineUser
   if (session === undefined && !user) return null // brief: restoring the session from storage
   if (!user) return <Login />
-  if (resetting && session) return <SetPassword onDone={() => setResetting(false)} />
+  if (resetting && session) return <SetPassword user={session.user} onDone={() => setResetting(false)} />
   // Keyed by user so signing in as someone else starts from a clean slate.
-  return <Home key={user.id} user={user} theme={theme} onToggleTheme={toggle} />
+  return (
+    <KeyGate key={user.id} user={user}>
+      {keyring => <Home user={user} keyring={keyring} theme={theme} onToggleTheme={toggle} />}
+    </KeyGate>
+  )
 }

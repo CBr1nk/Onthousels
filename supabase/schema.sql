@@ -67,6 +67,33 @@ alter table public.notes       add column if not exists parent_id uuid reference
 alter table public.notes       add column if not exists position double precision not null default 0;
 alter table public.note_shares add column if not exists position double precision not null default 0;
 
+-- Notes are sealed on the device before they're sent (see src/lib/crypto.ts), so the server only
+-- holds ciphertext: title_enc and body_enc, with title and content left blank. Each note has its
+-- own key (its pages share it), which its owner's devices derive; note_shares.wrapped_key is that
+-- key wrapped for the friend, under their key recipient_fpr. A note written before this keeps its
+-- plain title and content until its owner next opens Onthousels, which seals it.
+alter table public.notes       add column if not exists title_enc text;
+alter table public.notes       add column if not exists body_enc  text;
+alter table public.note_shares add column if not exists wrapped_key   text;
+alter table public.note_shares add column if not exists recipient_fpr text;
+
+-- Each person's key pair. The private key is only ever stored wrapped: with a key stretched from
+-- their password (which Supabase never sees), and with their recovery code. The public half is
+-- what friends wrap notes for them with.
+create table if not exists public.user_keys (
+  user_id           uuid primary key default auth.uid() references auth.users (id) on delete cascade,
+  priv_by_password  text not null,
+  priv_by_recovery  text not null,
+  recovery_salt     text not null,
+  created_at        timestamptz not null default now()
+);
+
+create table if not exists public.public_keys (
+  user_id      uuid primary key default auth.uid() references auth.users (id) on delete cascade,
+  public_key   text not null,
+  fingerprint  text not null
+);
+
 create index if not exists notes_user_created_idx      on public.notes (user_id, created_at desc);
 create index if not exists notes_parent_idx            on public.notes (parent_id);
 create index if not exists note_labels_label_idx       on public.note_labels (label_id);
@@ -186,13 +213,24 @@ create trigger notes_place_page
   before insert on public.notes
   for each row execute function private.place_page();
 
--- Only the friend a share belongs to can arrange it (its position among their tabs).
+-- Only the friend a share belongs to can arrange it (where it sits, pinned or not, among their
+-- tabs), and only the note's owner can hand them its key.
 create or replace function private.guard_share()
 returns trigger language plpgsql set search_path = '' as $$
 begin
   new.note_id := old.note_id;
   new.user_id := old.user_id;
   new.created_at := old.created_at;
+  if (select auth.uid()) is not null then
+    if old.user_id = (select auth.uid()) then
+      new.wrapped_key := old.wrapped_key;
+      new.recipient_fpr := old.recipient_fpr;
+    else
+      new.space := old.space;
+      new.pinned := old.pinned;
+      new.position := old.position;
+    end if;
+  end if;
   return new;
 end;
 $$;
@@ -255,9 +293,12 @@ alter table public.labels      enable row level security;
 alter table public.note_labels enable row level security;
 alter table public.friendships enable row level security;
 alter table public.note_shares enable row level security;
+alter table public.user_keys   enable row level security;
+alter table public.public_keys enable row level security;
 
 -- The app only talks to the database once signed in, so signed-out visitors get no access at all.
-revoke all on public.notes, public.labels, public.note_labels, public.friendships, public.note_shares from anon;
+revoke all on public.notes, public.labels, public.note_labels, public.friendships, public.note_shares,
+  public.user_keys, public.public_keys from anon;
 
 -- Your own notes, plus the ones friends have shared with you and their pages. Only the owner can
 -- delete a note; anyone it's shared with can add, edit and delete its pages.
@@ -333,6 +374,7 @@ create policy "end friendships" on public.friendships
 drop policy if exists "see shares" on public.note_shares;
 drop policy if exists "share own notes with friends" on public.note_shares;
 drop policy if exists "arrange own shares" on public.note_shares;
+drop policy if exists "hand over keys" on public.note_shares;
 drop policy if exists "end shares" on public.note_shares;
 create policy "see shares" on public.note_shares
   for select to authenticated
@@ -354,9 +396,42 @@ create policy "arrange own shares" on public.note_shares
   for update to authenticated
   using (user_id = (select auth.uid()))
   with check (user_id = (select auth.uid()));
+create policy "hand over keys" on public.note_shares
+  for update to authenticated
+  using (private.owns_note(note_id))
+  with check (private.owns_note(note_id));
 create policy "end shares" on public.note_shares
   for delete to authenticated
   using (user_id = (select auth.uid()) or private.owns_note(note_id));
+
+-- Your own wrapped private key, for no one else. Friends can see your public key, to share with you.
+drop policy if exists "own keys" on public.user_keys;
+create policy "own keys" on public.user_keys
+  for all to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
+
+drop policy if exists "see friends' keys" on public.public_keys;
+drop policy if exists "publish own key" on public.public_keys;
+drop policy if exists "replace own key" on public.public_keys;
+create policy "see friends' keys" on public.public_keys
+  for select to authenticated
+  using (
+    user_id = (select auth.uid())
+    or exists (
+      select 1 from public.friendships f
+      where f.status = 'accepted'
+        and ((f.requester_id = (select auth.uid()) and f.addressee_id = public_keys.user_id)
+          or (f.addressee_id = (select auth.uid()) and f.requester_id = public_keys.user_id))
+    )
+  );
+create policy "publish own key" on public.public_keys
+  for insert to authenticated
+  with check (user_id = (select auth.uid()));
+create policy "replace own key" on public.public_keys
+  for update to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()));
 
 -- ───────────────────────── Live updates ─────────────────────────
 -- Changes are broadcast to private Realtime channels: "user:<id>" for each person's own desk
@@ -372,7 +447,8 @@ begin
   end if;
   perform realtime.send(
     jsonb_build_object(
-      'id', new.id, 'user_id', new.user_id, 'title', new.title, 'content', new.content, 'mode', new.mode,
+      'id', new.id, 'user_id', new.user_id, 'title', new.title, 'content', new.content,
+      'title_enc', new.title_enc, 'body_enc', new.body_enc, 'mode', new.mode,
       'space', new.space, 'pinned', new.pinned, 'parent_id', new.parent_id, 'position', new.position,
       'created_at', new.created_at, 'updated_at', new.updated_at
     ),
@@ -403,9 +479,10 @@ begin
 end;
 $$;
 
+-- A friend handed a note's key hears of it too, so the note opens for them straight away.
 drop trigger if exists note_shares_broadcast on public.note_shares;
 create trigger note_shares_broadcast
-  after insert or delete on public.note_shares
+  after insert or delete or update of wrapped_key on public.note_shares
   for each row execute function private.broadcast_share();
 
 -- Tells both sides (including someone who has only been invited by email) that something changed.
@@ -503,3 +580,18 @@ begin
   where n.id = s.note_id and n.pinned;
 end;
 $$;
+
+-- ───────────────────────── Encryption: lockdown ─────────────────────────
+-- Once every note is sealed, the database can refuse plain text. That's when this returns 0 (a note
+-- is sealed the next time its owner opens Onthousels):
+--
+--   select count(*) from public.notes
+--   where title_enc is null or body_enc is null or title <> '' or content <> '{"type":"doc","content":[]}'::jsonb;
+--
+-- Then run, once:
+--
+--   alter table public.notes add constraint notes_sealed check (
+--     title = '' and content = '{"type":"doc","content":[]}'::jsonb and title_enc is not null and body_enc is not null
+--   );
+--
+-- Supabase's backups keep the plain text from before for as long as they're kept.

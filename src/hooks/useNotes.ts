@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RealtimeChannel } from '@supabase/supabase-js'
+import { open } from '../lib/crypto'
 import { withoutBlankEnd } from '../lib/doc'
 import { uuid } from '../lib/id'
+import type { Keyring, PublishedKey } from '../lib/keyring'
 import { keepStorage, loadSnapshot, saveSnapshot, type Snapshot } from '../lib/offline'
 import { createOutbox } from '../lib/outbox'
 import { supabase } from '../lib/supabase'
@@ -9,18 +11,25 @@ import type { Friend, FriendshipRow, Label, Note, NoteDraft, Space } from '../li
 
 type NoteFields = Omit<Note, 'labelIds' | 'shares'>
 
-interface NoteRow extends NoteFields {
+/** A note as the server keeps it: title and body sealed (see lib/crypto.ts), the rest in the open. */
+interface SealedFields extends NoteFields {
+  title_enc: string | null
+  body_enc: string | null
+}
+
+interface NoteRow extends SealedFields {
   note_labels: { label_id: string }[]
-  note_shares: { user_id: string; space: Space; pinned: boolean; position: number }[]
+  /** `wrapped_key` is the note's key wrapped for that friend, under their key `recipient_fpr`. */
+  note_shares: { user_id: string; space: Space; pinned: boolean; position: number; wrapped_key: string | null; recipient_fpr: string | null }[]
 }
 
 const NOTE_COLUMNS =
-  'id, user_id, title, content, mode, space, pinned, parent_id, position, created_at, updated_at, note_labels(label_id), note_shares(user_id, space, pinned, position)'
+  'id, user_id, title, content, title_enc, body_enc, mode, space, pinned, parent_id, position, created_at, updated_at, note_labels(label_id), note_shares(user_id, space, pinned, position, wrapped_key, recipient_fpr)'
 const FRIEND_COLUMNS = 'id, requester_id, requester_email, addressee_email, addressee_id, status, requester_alias, addressee_alias, created_at'
 
 const toNote =
   (me: string) =>
-  ({ note_labels, note_shares, ...row }: NoteRow): Note => {
+  ({ note_labels, note_shares, title_enc: _, body_enc: __, ...row }: NoteRow): Note => {
     const mine = row.user_id === me
     const share = note_shares.find(s => s.user_id === me)
     return {
@@ -34,6 +43,40 @@ const toNote =
       shares: mine ? note_shares.map(s => s.user_id) : [],
     }
   }
+
+/** A note's title and body, opened with its key. Null if this device can't open them (yet). */
+async function reveal(row: SealedFields, keyring: Keyring): Promise<Pick<Note, 'title' | 'content'> | null> {
+  // Written before notes were encrypted, and not sealed since.
+  if (row.title_enc == null && row.body_enc == null) return { title: row.title, content: row.content }
+  const key = keyring.keyFor(row.id)
+  if (!key) return null
+  try {
+    return {
+      title: row.title_enc == null ? row.title : await open(key, row.title_enc),
+      content: row.body_enc == null ? row.content : JSON.parse(await open(key, row.body_enc)),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Gets each note's key (this person's own, or a friend's from the copy wrapped on its share), then
+ * opens everything sealed with it. A friend's note this device can't open is left out until the
+ * friend hands over the key, which their app does the next time it loads.
+ */
+async function openRows(rows: NoteRow[], me: string, keyring: Keyring): Promise<Note[]> {
+  await Promise.all(
+    rows.map(r => {
+      if (r.parent_id) return keyring.link(r.id, r.parent_id)
+      if (r.user_id === me) return keyring.ensure(r.id)
+      const wrapped = r.note_shares.find(s => s.user_id === me)?.wrapped_key
+      return wrapped && keyring.unwrap(r.id, wrapped)
+    }),
+  )
+  const opened = await Promise.all(rows.map(async r => ({ r, fields: await reveal(r, keyring) })))
+  return opened.flatMap(({ r, fields }) => (fields ? [toNote(me)({ ...r, ...fields })] : []))
+}
 
 const toFriend =
   (me: string) =>
@@ -59,7 +102,7 @@ const upgrade = (userId: string, s: Snapshot): Required<Snapshot> => ({
 
 const byName = (a: Label, b: Label) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
 
-export function useNotes(userId: string, onError: (message: string) => void) {
+export function useNotes(userId: string, keyring: Keyring, onError: (message: string) => void) {
   const [notes, setNotes] = useState<Note[]>([])
   const [labels, setLabels] = useState<Label[]>([])
   const [friendships, setFriendships] = useState<FriendshipRow[]>([])
@@ -81,7 +124,7 @@ export function useNotes(userId: string, onError: (message: string) => void) {
 
   // Every write goes through here: kept on the device, sent in order, retried while offline.
   const [outbox] = useState(() =>
-    createOutbox(userId, {
+    createOutbox(userId, keyring, {
       onChange: (n, s) => {
         setPending(n)
         setStalled(s)
@@ -99,23 +142,57 @@ export function useNotes(userId: string, onError: (message: string) => void) {
       return
     }
     const before = outbox.pushes()
-    const [n, l, f] = await Promise.all([
+    const [n, l, f, k] = await Promise.all([
       supabase.from('notes').select(NOTE_COLUMNS).order('created_at', { ascending: false }),
       supabase.from('labels').select('id, name, space'),
       supabase.from('friendships').select(FRIEND_COLUMNS).order('created_at'),
+      supabase.from('public_keys').select('user_id, public_key, fingerprint'),
     ])
-    if (n.error || l.error || f.error) {
-      console.error(n.error ?? l.error ?? f.error)
+    if (n.error || l.error || f.error || k.error) {
+      console.error(n.error ?? l.error ?? f.error ?? k.error)
       if (!hasData.current) onErrorRef.current('Couldn’t reach your notes. Check your connection.')
-    } else if (outbox.pushes() === before) {
-      // (If a write was made mid-fetch, this copy may predate it; the next load catches up.)
-      setNotes((n.data as NoteRow[]).map(toNote(userId)))
+      setLoading(false)
+      return
+    }
+    const rows = n.data as NoteRow[]
+    await keyring.setFriends(k.data as PublishedKey[])
+    const opened = await openRows(rows, userId, keyring)
+    // (If a write was made mid-fetch, this copy may predate it; the next load catches up.)
+    if (outbox.pushes() === before) {
+      setNotes(opened)
       setLabels((l.data as Label[]).sort(byName))
       setFriendships(f.data as FriendshipRow[])
       hasData.current = true
+      catchUp(rows, opened)
     }
     setLoading(false)
-  }, [outbox, userId])
+  }, [outbox, keyring, userId])
+
+  /**
+   * Brings the server up to date with encryption: seals this person's notes still in plain text
+   * (written before notes were encrypted), and hands friends the key to notes shared with them that
+   * they can't open yet (they had no keys when it was shared, or have new ones since).
+   */
+  const catchUp = (rows: NoteRow[], opened: Note[]) => {
+    const byId = new Map(opened.map(n => [n.id, n]))
+    const plain = rows.filter(r => r.user_id === userId && (r.title_enc == null || r.body_enc == null) && byId.has(r.id))
+    // Notes before pages, which are sealed with their note's key.
+    for (const r of [...plain.filter(r => !r.parent_id), ...plain.filter(r => r.parent_id)]) {
+      const { id, title, content, mode, space, pinned } = byId.get(r.id)!
+      outbox.push(
+        r.parent_id
+          ? { kind: 'updateNote', row: { id, title, content, mode } }
+          : { kind: 'upsertNote', row: { id, title, content, mode, space, pinned } },
+      )
+    }
+    for (const r of rows) {
+      if (r.user_id !== userId || r.parent_id) continue
+      for (const s of r.note_shares) {
+        const fingerprint = keyring.friendFingerprint(s.user_id)
+        if (fingerprint && s.recipient_fpr !== fingerprint) outbox.push({ kind: 'wrapShareKey', noteId: r.id, userId: s.user_id })
+      }
+    }
+  }
 
   const loadFriends = useCallback(async () => {
     const { data, error } = await supabase.from('friendships').select(FRIEND_COLUMNS).order('created_at')
@@ -175,18 +252,22 @@ export function useNotes(userId: string, onError: (message: string) => void) {
       timer = window.setTimeout(load, 300)
     }
 
-    const patch = (row: NoteFields) => {
+    const patch = async (row: SealedFields) => {
       // Our own newer edit is still on its way; this would only rewind it.
       if (outbox.pendingFor(row.id)) return
       // A note new to this device comes with labels and shares the broadcast doesn't carry.
       if (!notesRef.current.some(n => n.id === row.id)) return refresh()
+      const fields = await reveal(row, keyring)
+      // Sealed with a key this device doesn't have yet; a fresh load brings it.
+      if (!fields) return refresh()
+      if (outbox.pendingFor(row.id)) return
       setNotes(prev =>
         prev.map(n =>
           n.id === row.id
             ? {
                 ...n,
-                title: row.title,
-                content: row.content,
+                title: fields.title,
+                content: fields.content,
                 mode: row.mode,
                 updated_at: row.updated_at,
                 space: n.user_id === userId ? row.space : n.space,
@@ -205,7 +286,7 @@ export function useNotes(userId: string, onError: (message: string) => void) {
         if (!live) return
         channel = supabase
           .channel(`user:${userId}`, { config: { private: true } })
-          .on('broadcast', { event: 'note' }, ({ payload }) => patch(payload as NoteFields))
+          .on('broadcast', { event: 'note' }, ({ payload }) => patch(payload as SealedFields))
           .on('broadcast', { event: 'note_gone' }, ({ payload }) => {
             const { id } = payload as { id: string }
             // An undone delete is on its way back.
@@ -226,7 +307,7 @@ export function useNotes(userId: string, onError: (message: string) => void) {
       window.clearTimeout(timer)
       if (channel) supabase.removeChannel(channel)
     }
-  }, [userId, load, loadFriends, outbox])
+  }, [userId, load, loadFriends, outbox, keyring])
 
   // Keep the device's copy in step with the desk.
   useEffect(() => {
@@ -352,11 +433,12 @@ export function useNotes(userId: string, onError: (message: string) => void) {
         shares: [],
       }
       setNotes(prev => [page, ...prev])
+      keyring.link(page.id, parent.id)
       const { labelIds, shares, ...row } = page
       outbox.push({ kind: 'insertNote', row })
       return page.id
     },
-    [outbox],
+    [outbox, keyring],
   )
 
   const renameNote = useCallback(

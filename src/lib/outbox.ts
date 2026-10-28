@@ -1,3 +1,6 @@
+import type { JSONContent } from '@tiptap/react'
+import { seal, wrapNoteKey } from './crypto'
+import { Unreachable, type Keyring } from './keyring'
 import { loadOutbox, saveOutbox } from './offline'
 import { supabase } from './supabase'
 import type { Label, Note, NoteDraft, Space } from './types'
@@ -22,20 +25,57 @@ export type Op =
   /** Where a friend's note sits among this person's tabs. */
   | { kind: 'setSharePosition'; noteId: string; userId: string; position: number }
   | { kind: 'removeShare'; noteId: string; userId: string }
+  /** Hands a friend the key to a note shared with them (they had none yet, or have new keys). */
+  | { kind: 'wrapShareKey'; noteId: string; userId: string }
 
-function send(op: Op) {
+/** What a sealed note's plain columns hold: nothing (the column default). */
+const BLANK = { type: 'doc', content: [] }
+
+/**
+ * Title and body sealed with the note's key. A friend's note that its owner hasn't sealed yet
+ * (they haven't signed in since notes were encrypted) has no key, and is written as it is.
+ */
+async function sealed(keyring: Keyring, id: string, fields: { title?: string; content?: JSONContent }) {
+  const key = keyring.keyFor(id)
+  if (!key) return fields
+  return {
+    ...(fields.title !== undefined && { title: '', title_enc: await seal(key, fields.title) }),
+    ...(fields.content !== undefined && { content: BLANK, body_enc: await seal(key, JSON.stringify(fields.content)) }),
+  }
+}
+
+/** The note's key wrapped for a friend, once both are to hand. */
+async function keyForFriend(keyring: Keyring, noteId: string, friendId: string) {
+  const key = keyring.keyFor(noteId)
+  const friend = key && (await keyring.friend(friendId))
+  return key && friend ? { wrapped_key: await wrapNoteKey(key, friend.key), recipient_fpr: friend.fingerprint } : null
+}
+
+const nothingToDo = { status: 204, error: null }
+
+/** Sends a write, sealing notes on the way: they're only ever plain on this device. */
+async function send(op: Op, keyring: Keyring) {
   switch (op.kind) {
-    case 'upsertNote':
-      return supabase.from('notes').upsert(op.row)
+    // Always this person's own note.
+    case 'upsertNote': {
+      const { id, title, content, ...fields } = op.row
+      await keyring.ensure(id)
+      return supabase.from('notes').upsert({ id, ...fields, ...(await sealed(keyring, id, { title, content })) })
+    }
     case 'updateNote': {
-      const { id, ...fields } = op.row
-      return supabase.from('notes').update(fields).eq('id', id)
+      const { id, title, content, mode } = op.row
+      return supabase.from('notes').update({ mode, ...(await sealed(keyring, id, { title, content })) }).eq('id', id)
     }
     case 'deleteNote':
       return supabase.from('notes').delete().eq('id', op.id)
     // Inserts ignore duplicates so a retry after a lost reply doesn't fail.
-    case 'insertNote':
-      return supabase.from('notes').upsert(op.row, { ignoreDuplicates: true })
+    // A page is sealed with its note's key.
+    case 'insertNote': {
+      const { title, content, ...row } = op.row
+      if (row.parent_id) keyring.link(row.id, row.parent_id)
+      if (row.user_id === keyring.userId) await keyring.ensure(row.parent_id ?? row.id)
+      return supabase.from('notes').upsert({ ...row, ...(await sealed(keyring, row.id, { title, content })) }, { ignoreDuplicates: true })
+    }
     case 'insertNoteLabels':
       return supabase.from('note_labels').upsert(op.rows, { ignoreDuplicates: true })
     case 'insertLabel':
@@ -48,12 +88,19 @@ function send(op: Op) {
       return supabase.from('note_labels').upsert({ note_id: op.noteId, label_id: op.labelId }, { ignoreDuplicates: true })
     case 'removeNoteLabel':
       return supabase.from('note_labels').delete().match({ note_id: op.noteId, label_id: op.labelId })
-    case 'insertShares':
-      return supabase.from('note_shares').upsert(op.rows, { ignoreDuplicates: true })
+    case 'insertShares': {
+      const rows = await Promise.all(op.rows.map(async r => ({ ...r, ...(await keyForFriend(keyring, r.note_id, r.user_id)) })))
+      return supabase.from('note_shares').upsert(rows, { ignoreDuplicates: true })
+    }
+    case 'wrapShareKey': {
+      const key = await keyForFriend(keyring, op.noteId, op.userId)
+      if (!key) return nothingToDo
+      return supabase.from('note_shares').update(key).match({ note_id: op.noteId, user_id: op.userId })
+    }
     case 'removeShare':
       return supabase.from('note_shares').delete().match({ note_id: op.noteId, user_id: op.userId })
     case 'renameNote':
-      return supabase.from('notes').update({ title: op.title }).eq('id', op.id)
+      return supabase.from('notes').update(await sealed(keyring, op.id, { title: op.title })).eq('id', op.id)
     case 'setPosition':
       return supabase.from('notes').update({ position: op.position }).eq('id', op.id)
     case 'setSharePosition':
@@ -85,7 +132,7 @@ export interface OutboxEvents {
  * Writes are kept on the device and sent one at a time, in order, so a slow autosave
  * can never land after a newer one. Without a connection they wait and retry.
  */
-export function createOutbox(userId: string, events: OutboxEvents) {
+export function createOutbox(userId: string, keyring: Keyring, events: OutboxEvents) {
   let ops: Op[] = []
   let inFlight: Op | null = null
   let stalled = false
@@ -112,16 +159,19 @@ export function createOutbox(userId: string, events: OutboxEvents) {
   }
 
   async function drain(): Promise<boolean> {
-    await ready
+    await Promise.all([ready, keyring.ready])
     while (ops.length) {
       const op = ops[0]
       inFlight = op
       let status = 0
       let error: unknown = null
       try {
-        ;({ status, error } = await send(op))
+        ;({ status, error } = await send(op, keyring))
       } catch (e) {
         error = e
+        // A failed fetch, or a friend's key that couldn't be looked up, is worth another go.
+        // Anything else thrown is sealing gone wrong, which retrying won't fix.
+        if (!(e instanceof Unreachable || e instanceof TypeError)) status = 400
       }
       inFlight = null
       if (error && (retryable(status) || !navigator.onLine)) {

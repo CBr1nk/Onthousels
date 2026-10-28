@@ -1,5 +1,6 @@
 import type { User } from '@supabase/supabase-js'
 import { createStore, del, get, set } from 'idb-keyval'
+import type { DeviceKeys } from './crypto'
 import type { FriendshipRow, Label, Note } from './types'
 
 // Everything kept on the device so the desk opens, and can be written on, without a signal.
@@ -18,9 +19,22 @@ export const saveSnapshot = (userId: string, snapshot: Snapshot) => set(`snapsho
 export const loadOutbox = <T>(userId: string) => get<T[]>(`outbox:${userId}`, db).then(ops => ops ?? [])
 export const saveOutbox = <T>(userId: string, ops: T[]) => set(`outbox:${userId}`, ops, db)
 
+// The keys that open this person's notes, so the desk opens without the password every time.
+// (The notes themselves are kept here in the clear anyway; the device is trusted.)
+export const loadDeviceKeys = (userId: string) => get<DeviceKeys>(`keys:${userId}`, db)
+export const saveDeviceKeys = (userId: string, keys: DeviceKeys) => set(`keys:${userId}`, keys, db)
+
+/** Note keys by note id, and each page's note. */
+export interface NoteKeys {
+  keys: Record<string, CryptoKey>
+  parents: Record<string, string>
+}
+export const loadNoteKeys = (userId: string) => get<NoteKeys>(`notekeys:${userId}`, db)
+export const saveNoteKeys = (userId: string, keys: NoteKeys) => set(`notekeys:${userId}`, keys, db)
+
 export async function clearOffline(userId: string) {
   forgetUser()
-  await Promise.all([del(`snapshot:${userId}`, db), del(`outbox:${userId}`, db)])
+  await Promise.all(['snapshot', 'outbox', 'keys', 'notekeys'].map(k => del(`${k}:${userId}`, db)))
 }
 
 /** Ask the browser not to evict our copy when space runs low. */

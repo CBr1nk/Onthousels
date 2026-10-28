@@ -542,7 +542,8 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
-.friends-item + .me {
+.friends-item + .me,
+.export-item + .me {
   margin-top: 0;
 }
 
@@ -1749,6 +1750,27 @@ code {
 .welcome-error {
   margin: 18px 0 0;
   color: var(--accent);
+  font-size: 0.9rem;
+}
+
+.recovery-code {
+  margin: 0;
+  padding: 14px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 1rem;
+  line-height: 1.7;
+  word-spacing: 0.3em;
+  text-align: center;
+  user-select: all;
+}
+
+.saved-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--ink-soft);
   font-size: 0.9rem;
 }
 

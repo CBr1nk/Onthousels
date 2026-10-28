@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { User } from '@supabase/supabase-js'
 import type { Label } from '../lib/types'
-import { CheckIcon, LeaveIcon, NotesIcon, PencilIcon, PeopleIcon, PlusIcon, TagIcon, TrashIcon } from './Icons'
+import { CheckIcon, DownloadIcon, LeaveIcon, NotesIcon, PencilIcon, PeopleIcon, PlusIcon, TagIcon, TrashIcon } from './Icons'
 
 interface Props {
   user: User
@@ -13,6 +13,8 @@ interface Props {
   /** Friend requests waiting for an answer. */
   requests: number
   onOpenFriends: () => void
+  /** Downloads every note as a JSON file. */
+  onExport: () => void
   onSelect: (labelId: string | null) => void
   onCreate: (name: string) => void
   onRename: (id: string, name: string) => void
@@ -128,6 +130,18 @@ export function Sidebar(props: Props) {
               {props.requests}
             </span>
           )}
+        </button>
+
+        <button
+          type="button"
+          className="nav-item export-item"
+          onClick={() => {
+            props.onExport()
+            onClose()
+          }}
+        >
+          <DownloadIcon size={19} />
+          <span className="nav-name">Export notes</span>
         </button>
 
         <div className="me">

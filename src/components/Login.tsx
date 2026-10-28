@@ -1,10 +1,39 @@
 import { useState, type FormEvent } from 'react'
+import type { User } from '@supabase/supabase-js'
+import { stretch, wrapWithPassword } from '../lib/crypto'
+import { handOver } from '../lib/keyring'
+import { loadDeviceKeys } from '../lib/offline'
 import { supabase } from '../lib/supabase'
 
 type Mode = 'signin' | 'signup' | 'forgot'
 
 // BASE_URL keeps the /Onthousels/ path GitHub Pages serves the app from.
 const appUrl = () => window.location.origin + import.meta.env.BASE_URL
+
+/**
+ * Signs in with the password stretched (see lib/crypto.ts), so Supabase never sees it as typed,
+ * and hands the key it unwraps to the desk. An account made before notes were encrypted still has
+ * the typed password on the server; it's swapped for the stretched one here.
+ */
+export async function signIn(email: string, password: string) {
+  const { authPassword, kek } = await stretch(email, password)
+  // Before signing in: the desk opens the moment the session arrives.
+  handOver(email, kek)
+  let { error } = await supabase.auth.signInWithPassword({ email, password: authPassword })
+  if (error?.message === 'Invalid login credentials') {
+    const legacy = await supabase.auth.signInWithPassword({ email, password })
+    if (!legacy.error) {
+      error = null
+      const { error: e } = await supabase.auth.updateUser({ password: authPassword })
+      // It's tried again at the next sign-in.
+      if (e) console.error(e)
+    }
+  }
+  return { error, kek }
+}
+
+export const signInError = (message: string) =>
+  message === 'Invalid login credentials' ? 'That email and password don’t match.' : message
 
 export function Login() {
   const [mode, setMode] = useState<Mode>('signin')
@@ -20,8 +49,8 @@ export function Login() {
     setError(null)
     setNotice(null)
     if (mode === 'signin') {
-      const { error } = await supabase.auth.signInWithPassword({ email, password })
-      if (error) setError(error.message === 'Invalid login credentials' ? 'That email and password don’t match.' : error.message)
+      const { error } = await signIn(email, password)
+      if (error) setError(signInError(error.message))
     } else if (mode === 'forgot') {
       const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: appUrl() })
       if (error) setError(error.message)
@@ -29,9 +58,11 @@ export function Login() {
       // PKCE ties the link to this browser, which holds the matching code verifier.
       else setNotice('If there’s an account for that email, a link to choose a new password is on its way. Open it in this browser.')
     } else {
+      const { authPassword, kek } = await stretch(email, password)
+      handOver(email, kek)
       const { data, error } = await supabase.auth.signUp({
         email,
-        password,
+        password: authPassword,
         options: { emailRedirectTo: appUrl() },
       })
       if (error) setError(error.message === 'User already registered' ? 'There’s already an account with that email.' : error.message)
@@ -109,8 +140,12 @@ export function Login() {
   )
 }
 
-// Shown after following a password-reset link: the link signs the user in, and this sets the new password.
-export function SetPassword({ onDone }: { onDone: () => void }) {
+/**
+ * Shown after following a password-reset link: the link signs the user in, and this sets the new
+ * password. The key that opens their notes is wrapped with the new one too: straight away on a
+ * device that still has it, otherwise once they enter their recovery code.
+ */
+export function SetPassword({ user, onDone }: { user: User; onDone: () => void }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -119,10 +154,32 @@ export function SetPassword({ onDone }: { onDone: () => void }) {
     e.preventDefault()
     setBusy(true)
     setError(null)
-    const { error } = await supabase.auth.updateUser({ password })
+    const email = user.email ?? ''
+    const { authPassword, kek } = await stretch(email, password)
+    const { error } = await supabase.auth.updateUser({ password: authPassword })
+    // (Trying again after the key failed to save: the password is already in.)
+    if (error && error.code !== 'same_password') {
+      setBusy(false)
+      return setError(error.message)
+    }
+    // (Unless they were replaced on another device since: then this copy is no use.)
+    const keys = await loadDeviceKeys(user.id).catch(() => undefined)
+    const published = keys && (await supabase.from('public_keys').select('fingerprint').eq('user_id', user.id).maybeSingle()).data
+    if (keys && published?.fingerprint === keys.fingerprint) {
+      const { error } = await supabase
+        .from('user_keys')
+        .update({ priv_by_password: await wrapWithPassword(keys, kek) })
+        .eq('user_id', user.id)
+      if (error) {
+        console.error(error)
+        setBusy(false)
+        return setError('Your password is saved, but this device couldn’t update the key to your notes. Check your connection and try again.')
+      }
+    } else {
+      handOver(email, kek)
+    }
     setBusy(false)
-    if (error) setError(error.message)
-    else onDone()
+    onDone()
   }
 
   return (
