@@ -1,26 +1,35 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
-import { EditorContent, Node, useEditor, useEditorState, type Editor, type Extensions, type JSONContent } from '@tiptap/react'
-import StarterKit from '@tiptap/starter-kit'
-import { TaskList } from '@tiptap/extension-list'
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react'
+import { EditorContent, useEditor, useEditorState, type Editor, type Extensions, type JSONContent } from '@tiptap/react'
 import { Placeholder } from '@tiptap/extensions'
 import { Collaboration } from '@tiptap/extension-collaboration'
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret'
-import * as Y from 'yjs'
-import { Awareness } from 'y-protocols/awareness'
-import { canonical, joinNote, meta, seed, SEED, setText, titleText, writeBody, type Person } from '../lib/collab'
+import type * as Y from 'yjs'
+import type { Awareness } from 'y-protocols/awareness'
+import {
+  appendBlankItem,
+  bodyOf,
+  canonical,
+  meta,
+  REMOTE,
+  removeBlankItem,
+  SEED,
+  setText,
+  tidyBody,
+  titleText,
+  writeBody,
+  type NoteState,
+  type Person,
+} from '../lib/collab'
 import { hashId, isBlank, toChecklist, toText, withoutBlankEnd } from '../lib/doc'
 import { Hashtags, takeTagBeforeCursor } from '../lib/hashtags'
-import { appendBlankItem, attachTaskDrag, DraggableTaskItem, editorDom, setTasks, TaskKeys, whenMounted } from '../lib/tasks'
+import { liveNote, type LiveOptions } from '../lib/live'
+import { bodyExtensions } from '../lib/schema'
+import { attachTaskDrag, editorDom, whenMounted } from '../lib/tasks'
 import type { Label, NoteDraft, NoteMode } from '../lib/types'
 import { ChecklistIcon, PagesIcon, PencilIcon, PeopleIcon, PlusIcon, TagIcon, TextIcon, TrashIcon } from './Icons'
 import { LabelPicker } from './LabelPicker'
 import { SharePicker, type ShareInfo } from './SharePicker'
 import { ArrangeTabs, NewTabForm } from './TabTools'
-
-// In checklist mode the whole note is a single task list.
-const ChecklistDoc = Node.create({ name: 'doc', topNode: true, content: 'taskList' })
-
-const sharedKit = { heading: false, code: false, codeBlock: false, blockquote: false, horizontalRule: false, link: false } as const
 
 interface Together {
   doc: Y.Doc
@@ -36,7 +45,6 @@ function extensionsFor(mode: NoteMode, onTag: (name: string) => void, together?:
     includeChildren: true,
   })
   const hashtags = Hashtags.configure({ onTag })
-  // Edits go through the shared document, which keeps its own undo history.
   const collab = together
     ? [
         Collaboration.configure({ document: together.doc, field: mode }),
@@ -47,29 +55,8 @@ function extensionsFor(mode: NoteMode, onTag: (name: string) => void, together?:
         }),
       ]
     : []
-  const kit = { ...sharedKit, ...(together && { undoRedo: false as const }) }
-  if (mode === 'text') return [StarterKit.configure(kit), placeholder, hashtags, ...collab]
-  return [
-    StarterKit.configure({
-      ...kit,
-      document: false,
-      trailingNode: false,
-      bulletList: false,
-      orderedList: false,
-      listItem: false,
-      listKeymap: false,
-    }),
-    ChecklistDoc,
-    TaskList,
-    DraggableTaskItem.configure({ nested: true }),
-    TaskKeys,
-    placeholder,
-    hashtags,
-    ...collab,
-  ]
+  return [...bodyExtensions(mode, Boolean(together)), placeholder, hashtags, ...collab]
 }
-
-const noTag = () => {}
 
 // Pencil colours for friends' carets.
 const CARET_COLORS = ['#2f6690', '#b0563d', '#3f7d5a', '#8a5aa8', '#a07a1f', '#2c7c86']
@@ -338,6 +325,7 @@ export function NoteEditor(props: Props) {
               titleAction={titleAction}
               strip={strip}
               shared={shared}
+              stored={saved}
               autoFocus={false}
               me={props.me}
               nameOf={props.nameOf}
@@ -362,6 +350,7 @@ export function NoteEditor(props: Props) {
                 }
                 strip={strip}
                 shared={shared}
+                stored={activePage}
                 autoFocus={fresh.current === activePage.id}
                 me={props.me}
                 nameOf={props.nameOf}
@@ -537,6 +526,8 @@ interface PageProps {
   /** Between the title and the text. */
   strip?: ReactNode
   shared: boolean
+  /** As it's saved now (by this person, or a friend), so a save that would add nothing is skipped. */
+  stored?: NoteState
   autoFocus: boolean
   me: Person
   nameOf: (userId: string) => string
@@ -546,69 +537,90 @@ interface PageProps {
   onTitle?: (title: string) => void
 }
 
-/** One note or page being edited, as a shared document so friends can write in it at the same time. */
+const fingerprint = (d: NoteState) => canonical({ title: d.title, mode: d.mode, content: d.content })
+
+/** A note as it would be saved: a checklist one line to an item, without the empty items at its end. */
+const asSaved = (d: NoteState): NoteState => {
+  const content = tidyBody(d.mode, d.content)
+  return { title: d.title, mode: d.mode, content: d.mode === 'checklist' ? withoutBlankEnd(content) : content }
+}
+
+// After a friend's change, wait a little longer before saving: they'll most likely have saved it already.
+const SAVE_AFTER = 700
+const SAVE_AFTER_FRIEND = 2500
+
+/**
+ * One note or page being edited, as a shared document so friends can write in it at the same time
+ * (see lib/live.ts). What's saved is read from that document, not from the editor on screen.
+ */
 function Page(props: PageProps) {
   const { ref, initial, isNew, root, shared } = props
   const cb = useRef(props)
   cb.current = props
 
-  // A note nobody else has is built from what's saved straight away; a shared one waits to hear
-  // whether a friend already has it open.
-  const [{ doc, awareness }] = useState(() => {
-    const doc = new Y.Doc()
-    if (!shared) seed(doc, initial, extensionsFor(initial.mode, noTag))
-    return { doc, awareness: new Awareness(doc) }
+  const options = (): LiveOptions => ({
+    shared: cb.current.shared,
+    me: cb.current.me,
+    saved: () => cb.current.initial,
   })
-  const [ready, setReady] = useState(!shared)
-  const readyRef = useRef(ready)
-  const [peers, setPeers] = useState<Person[]>([])
+  // A note nobody else has is built from what's saved straight away; a shared one waits to hear
+  // whether a friend already has it open. (It may still be here from a moment ago, already built.)
+  const [live] = useState(() => liveNote(initial.id, options()))
+  const { doc, awareness } = live
+  const { ready, peers } = useSyncExternalStore(live.subscribe, live.getSnapshot)
+  useEffect(() => live.hold(options(), true), [live])
+  useEffect(() => live.configure(options()), [live, shared])
 
-  const [title, setTitle] = useState(initial.title)
-  const [mode, setMode] = useState<NoteMode>(initial.mode)
+  const [title, setTitle] = useState(() => (live.ready ? titleText(doc).toString() : initial.title))
+  const [mode, setMode] = useState<NoteMode>(() => (live.ready && meta(doc).get('mode')) || initial.mode)
 
-  const titleRef = useRef(initial.title)
-  const modeRef = useRef(initial.mode)
-  const contentRef = useRef(initial.content)
+  const titleRef = useRef(title)
+  const modeRef = useRef(mode)
   const dirty = useRef(false)
   const persisted = useRef(!isNew)
   const timer = useRef<number | undefined>(undefined)
   const focusBody = useRef(isNew || props.autoFocus)
+  // The empty line this person's list opened with, to take away again if it stays empty.
+  const blankLine = useRef<Y.XmlElement | null>(null)
 
-  // A list is kept without the empty items at its end (like the fresh line it opens with).
-  const draft = (): NoteDraft => ({
-    id: initial.id,
-    title: root ? titleRef.current : (cb.current.name ?? titleRef.current),
-    content: modeRef.current === 'checklist' ? withoutBlankEnd(contentRef.current) : contentRef.current,
-    mode: modeRef.current,
-    space: initial.space,
-    pinned: initial.pinned,
-  })
+  /** The note as it stands, ready to save; null if the shared document can't be read. */
+  const draft = (): NoteDraft | null => {
+    const body = live.ready ? bodyOf(doc, modeRef.current) : initial.content
+    if (!body) return null
+    const title = root ? titleRef.current : (cb.current.name ?? titleRef.current)
+    return { ...asSaved({ title, mode: modeRef.current, content: body }), id: initial.id, space: initial.space, pinned: initial.pinned }
+  }
 
   // What was last saved, so a save that would change nothing (opening a list adds a line and
   // closing takes it away again) doesn't mark the note as edited.
-  const fingerprint = (d: NoteDraft) => canonical({ title: d.title, mode: d.mode, content: d.content })
   const lastSaved = useRef<string | null>(null)
-  lastSaved.current ??= fingerprint({
-    ...initial,
-    content: initial.mode === 'checklist' ? withoutBlankEnd(initial.content) : initial.content,
-  })
+  lastSaved.current ??= fingerprint(asSaved(initial))
+  const lastDraft = useRef<NoteDraft>(initial)
+  /** Saved like this already (by a friend, most likely, or this person a moment ago). */
+  const isStored = (f: string) => cb.current.stored !== undefined && f === fingerprint(asSaved(cb.current.stored))
 
   const save = (force = false) => {
     window.clearTimeout(timer.current)
+    timer.current = undefined
     if (!dirty.current && !force) return
     dirty.current = false
     const d = draft()
+    if (!d) return
     const f = fingerprint(d)
     if (f === lastSaved.current && !force) return
     lastSaved.current = f
+    lastDraft.current = d
+    if (isStored(f) && !force) return
     persisted.current = true
     cb.current.onSave(d)
   }
   // Autosave shortly after a pause, whoever was writing.
-  const touch = () => {
+  const touch = (friend: boolean) => {
     dirty.current = true
+    // A friend's typing doesn't put off a save of this person's own.
+    if (friend && timer.current !== undefined) return
     window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => save(), 700)
+    timer.current = window.setTimeout(() => save(), friend ? SAVE_AFTER_FRIEND : SAVE_AFTER)
   }
   const touchRef = useRef(touch)
   touchRef.current = touch
@@ -629,7 +641,7 @@ function Page(props: PageProps) {
       if (cb.current.root) cb.current.onTitle?.(titleRef.current)
     }
     const onUpdate = (_: Uint8Array, origin: unknown) => {
-      if (origin !== SEED && readyRef.current) touchRef.current()
+      if (origin !== SEED && live.ready) touchRef.current(origin === REMOTE)
     }
     m.observe(onMeta)
     t.observe(onTitle)
@@ -639,18 +651,16 @@ function Page(props: PageProps) {
       t.unobserve(onTitle)
       doc.off('update', onUpdate)
     }
-  }, [doc])
+  }, [doc, live])
 
-  // Friends' names on their carets, as this person knows them.
+  // Friends' names on their carets, as this person knows them. The name is drawn by CSS from an
+  // attribute rather than written into the page: text there could be taken up into the line beside
+  // it (a phone's keyboard does this when it splits a line next to a friend's caret).
   const caret = useCallback((user: Record<string, string>) => {
     const el = document.createElement('span')
     el.className = 'collab-caret'
-    el.style.borderColor = user.color
-    const label = document.createElement('span')
-    label.className = 'collab-caret-label'
-    label.style.backgroundColor = user.color
-    label.textContent = cb.current.nameOf(user.id) || user.name
-    el.append(label)
+    el.style.setProperty('--caret', user.color)
+    el.dataset.name = cb.current.nameOf(user.id) || user.name
     return el
   }, [])
 
@@ -662,44 +672,12 @@ function Page(props: PageProps) {
         name => cb.current.onTag?.(name),
         ready ? { doc, awareness, me: { ...props.me, color: caretColor(props.me.userId) }, caret } : undefined,
       ),
-      content: ready ? undefined : initial.content,
+      content: ready ? undefined : tidyBody(initial.mode, initial.content),
       editable: ready,
       editorProps: { attributes: { class: 'prose editor-prose', 'aria-label': root ? 'Note' : `Page: ${props.name ?? ''}` } },
-      onCreate: ({ editor }) => {
-        if (readyRef.current) contentRef.current = editor.getJSON()
-      },
-      onUpdate: ({ editor }) => {
-        if (readyRef.current) contentRef.current = editor.getJSON()
-      },
     },
     [mode, ready],
   )
-
-  // A shared note (and each of its pages) is edited together over its own channel.
-  useEffect(() => {
-    if (!shared) return
-    const markReady = () => {
-      readyRef.current = true
-      setReady(true)
-    }
-    return joinNote({
-      noteId: initial.id,
-      doc,
-      awareness,
-      me: cb.current.me,
-      isReady: () => readyRef.current,
-      onAlone: () => {
-        seed(doc, cb.current.initial, extensionsFor(cb.current.initial.mode, noTag))
-        markReady()
-      },
-      onSynced: markReady,
-      onPeers: setPeers,
-    })
-  }, [shared, initial.id, doc, awareness])
-
-  // Stop renewing this person's caret once the page is closed. (Saving on the way out is up to
-  // the sheet, which knows whether the note is being kept or was just deleted.)
-  useEffect(() => () => awareness.destroy(), [awareness])
 
   useEffect(() => {
     cb.current.onView({ editor, mode, ready, peers })
@@ -715,7 +693,7 @@ function Page(props: PageProps) {
     const cancel = whenMounted(editor, () => {
       frame = requestAnimationFrame(() => {
         if (!editorDom(editor)) return
-        if (list) appendBlankItem(editor)
+        if (list) blankLine.current = appendBlankItem(doc) ?? blankLine.current
         editor.commands.focus('end')
       })
     })
@@ -723,7 +701,7 @@ function Page(props: PageProps) {
       cancel()
       cancelAnimationFrame(frame)
     }
-  }, [editor, ready, mode])
+  }, [editor, ready, mode, doc])
 
   // List items can be dragged by their grips to reorder and nest them.
   useEffect(() => {
@@ -747,29 +725,30 @@ function Page(props: PageProps) {
 
   useImperativeHandle(ref, () => ({
     finish: () => {
-      const tag = root && editor ? takeTagBeforeCursor(editor) : null
-      // Take the empty line off the end for anyone else who has the list open, too.
-      if (editor && !editor.isDestroyed && readyRef.current && modeRef.current === 'checklist') {
-        const json = editor.getJSON()
-        const trimmed = withoutBlankEnd(json)
-        if (trimmed !== json) setTasks(editor, trimmed)
-      }
+      const tag = root && editor && live.ready && editorDom(editor) ? takeTagBeforeCursor(editor) : null
+      // Take the empty line off the end again, for anyone else who has the list open too.
+      if (blankLine.current && live.ready) removeBlankItem(blankLine.current)
+      blankLine.current = null
       window.clearTimeout(timer.current)
-      const d = draft()
-      const f = fingerprint(d)
-      const info = { draft: d, dirty: f !== lastSaved.current, persisted: persisted.current, tag }
+      timer.current = undefined
       // Whoever finished it saves it now, so leaving doesn't save it again.
       dirty.current = false
+      const d = draft()
+      // Unreadable (which shouldn't happen): leave what's saved as it is.
+      if (!d) return { draft: lastDraft.current, dirty: false, persisted: persisted.current, tag }
+      const f = fingerprint(d)
+      const info = { draft: d, dirty: f !== lastSaved.current && !isStored(f), persisted: persisted.current, tag }
       lastSaved.current = f
       return info
     },
     switchMode: next => {
-      if (next === modeRef.current || !readyRef.current) return
-      const content = next === 'checklist' ? toChecklist(contentRef.current) : toText(contentRef.current)
-      contentRef.current = content
+      if (next === modeRef.current || !live.ready) return
+      const current = bodyOf(doc, modeRef.current)
+      if (!current) return
+      blankLine.current = null
       focusBody.current = true
       // Everyone with it open switches with it.
-      writeBody(doc, next, content, extensionsFor(next, noTag))
+      writeBody(doc, next, next === 'checklist' ? toChecklist(current) : toText(current))
     },
     ensureSaved: () => {
       if (!persisted.current) save(true)

@@ -100,6 +100,9 @@ const upgrade = (userId: string, s: Snapshot): Required<Snapshot> => ({
   friendships: s.friendships ?? [],
 })
 
+/** How long things must be quiet before catching up on a change that had to be passed over. */
+const QUIET = 2500
+
 const byName = (a: Label, b: Label) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
 
 export function useNotes(userId: string, keyring: Keyring, onError: (message: string) => void) {
@@ -247,20 +250,22 @@ export function useNotes(userId: string, keyring: Keyring, onError: (message: st
     let channel: RealtimeChannel | null = null
     let joined = false
     let timer: number | undefined
-    const refresh = () => {
+    const refresh = (after = 300) => {
       window.clearTimeout(timer)
-      timer = window.setTimeout(load, 300)
+      timer = window.setTimeout(load, after)
     }
 
     const patch = async (row: SealedFields) => {
-      // Our own newer edit is still on its way; this would only rewind it.
-      if (outbox.pendingFor(row.id)) return
+      // Our own newer edit is still on its way; this would only rewind it. Fetch everything again
+      // once it's in (a load sends what's waiting first), rather than miss this change altogether:
+      // a desk left showing an old copy would later save that old copy back over it.
+      if (outbox.pendingFor(row.id)) return refresh(QUIET)
       // A note new to this device comes with labels and shares the broadcast doesn't carry.
       if (!notesRef.current.some(n => n.id === row.id)) return refresh()
       const fields = await reveal(row, keyring)
       // Sealed with a key this device doesn't have yet; a fresh load brings it.
       if (!fields) return refresh()
-      if (outbox.pendingFor(row.id)) return
+      if (outbox.pendingFor(row.id)) return refresh(QUIET)
       setNotes(prev =>
         prev.map(n =>
           n.id === row.id
@@ -292,7 +297,7 @@ export function useNotes(userId: string, keyring: Keyring, onError: (message: st
             // An undone delete is on its way back.
             if (!outbox.pendingFor(id)) setNotes(prev => prev.filter(n => n.id !== id))
           })
-          .on('broadcast', { event: 'refresh' }, refresh)
+          .on('broadcast', { event: 'refresh' }, () => refresh())
           .on('broadcast', { event: 'friends' }, () => loadFriends())
           .subscribe(status => {
             if (status !== 'SUBSCRIBED') return
@@ -337,6 +342,11 @@ export function useNotes(userId: string, keyring: Keyring, onError: (message: st
     },
     [outbox, userId],
   )
+
+  /** Shows a note's body changed on this device only, until it's saved (or put back). */
+  const showContent = useCallback((id: string, content: Note['content']) => {
+    setNotes(prev => prev.map(n => (n.id === id ? { ...n, content } : n)))
+  }, [])
 
   /**
    * Deletes immediately and returns an undo function that restores the note, its pages, labels and
@@ -593,6 +603,7 @@ export function useNotes(userId: string, keyring: Keyring, onError: (message: st
     /** No connection, or writes are failing for want of one. */
     offline: !online || stalled,
     saveNote,
+    showContent,
     deleteNote,
     toggleNoteLabel,
     shareNote,

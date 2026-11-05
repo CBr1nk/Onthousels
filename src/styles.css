@@ -1273,22 +1273,25 @@ code {
   animation: breathe 2.4s ease-in-out infinite;
 }
 
-/* A friend's caret, with their name hung above it */
+/* A friend's caret, with their name hung above it. The name comes from an attribute, so the
+   caret holds no text that could find its way into the line beside it. */
 .collab-caret {
   position: relative;
   margin: 0 -1px;
-  border-left: 2px solid;
+  border-left: 2px solid var(--caret, currentColor);
   border-right: 0;
   word-break: normal;
   pointer-events: none;
 }
 
-.collab-caret-label {
+.collab-caret::after {
+  content: attr(data-name);
   position: absolute;
   bottom: 100%;
   left: -2px;
   padding: 1px 6px;
   border-radius: 4px 4px 4px 0;
+  background: var(--caret, currentColor);
   color: #fff;
   font-family: var(--font-text);
   font-size: 0.7rem;

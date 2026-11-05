@@ -47,7 +47,7 @@ function renderNode(node: JSONContent, key: number, ctx: Ctx): ReactNode {
         </ul>
       )
     case 'taskItem': {
-      const index = ctx.taskIndex++ // pre-order numbering, mirrored by toggleTaskAt
+      const index = ctx.taskIndex++ // pre-order numbering, mirrored by taskAt and setTaskChecked
       const checked = Boolean(node.attrs?.checked)
       return (
         <li key={key} className={checked ? 'task done' : 'task'}>

@@ -63,15 +63,41 @@ export function isBlank(title: string, content: JSONContent): boolean {
   return title.trim() === '' && plainText(content).trim() === ''
 }
 
-/** Flips the n-th task item (pre-order, matching NoteRenderer's numbering). */
-export function toggleTaskAt(doc: JSONContent, index: number): JSONContent {
-  let seen = -1
+/** A checklist item's own text (without the items nested under it). */
+const ownText = (item: JSONContent) =>
+  (item.content ?? [])
+    .filter(c => c.type !== 'taskList')
+    .map(plainText)
+    .join(' ')
+
+/** Every task item in pre-order (matching NoteRenderer's numbering). */
+function taskItems(doc: JSONContent): JSONContent[] {
+  const out: JSONContent[] = []
+  const walk = (node: JSONContent) => {
+    if (node.type === 'taskItem') out.push(node)
+    node.content?.forEach(walk)
+  }
+  walk(doc)
+  return out
+}
+
+/** The n-th task item (pre-order, matching NoteRenderer's numbering). */
+export function taskAt(doc: JSONContent, index: number): { text: string; checked: boolean } | null {
+  const item = taskItems(doc)[index]
+  return item ? { text: ownText(item), checked: Boolean(item.attrs?.checked) } : null
+}
+
+/**
+ * Ticks or unticks an item that was seen as the n-th, reading `text`. The list may have changed
+ * since (a friend writing in it), so if the n-th item no longer reads that, the first that does is
+ * used instead. Null if there's no such item any more.
+ */
+export function setTaskChecked(doc: JSONContent, index: number, text: string, checked: boolean): JSONContent | null {
+  const items = taskItems(doc)
+  const target = ownText(items[index] ?? {}) === text ? items[index] : items.find(i => ownText(i) === text && Boolean(i.attrs?.checked) !== checked)
+  if (!target) return null
   const walk = (node: JSONContent): JSONContent => {
-    let next = node
-    if (node.type === 'taskItem') {
-      seen++
-      if (seen === index) next = { ...node, attrs: { ...node.attrs, checked: !node.attrs?.checked } }
-    }
+    const next = node === target ? { ...node, attrs: { ...node.attrs, checked } } : node
     return next.content ? { ...next, content: next.content.map(walk) } : next
   }
   return walk(doc)
@@ -129,7 +155,7 @@ export function buildTasks(flat: FlatTask[]): JSONContent {
   const top: JSONContent[] = []
   const open: { depth: number; item: JSONContent }[] = []
   for (const f of flat) {
-    const item: JSONContent = { type: 'taskItem', attrs: f.attrs, content: [...f.blocks] }
+    const item: JSONContent = { type: 'taskItem', ...(f.attrs && { attrs: f.attrs }), content: [...f.blocks] }
     while (open.length && open[open.length - 1].depth >= f.depth) open.pop()
     const parent = open[open.length - 1]?.item
     if (!parent) {
@@ -142,6 +168,50 @@ export function buildTasks(flat: FlatTask[]): JSONContent {
     open.push({ depth: f.depth, item })
   }
   return top.length ? { type: 'doc', content: [{ type: 'taskList', content: top }] } : emptyDoc('checklist')
+}
+
+const isLine = (n: JSONContent | undefined) => n?.type === 'paragraph' && !n.content?.some(c => c.type === 'hardBreak')
+const isNormalItem = (item: JSONContent): boolean => {
+  const [first, ...rest] = item.content ?? []
+  return item.type === 'taskItem' && isLine(first) && rest.every(isNormalList)
+}
+const isNormalList = (list: JSONContent): boolean => list.type === 'taskList' && Boolean(list.content?.length) && list.content!.every(isNormalItem)
+
+/**
+ * A checklist with one line to each item, each with its own checkbox. Lists saved before that
+ * was kept to can hold an item with several lines (all but the first without a checkbox), lines
+ * split by soft breaks, or more than one list; each line becomes an item of its own, and the
+ * lists one list. A checklist that's fine already comes back as it is.
+ */
+export function normalizeChecklist(doc: JSONContent): JSONContent {
+  if (doc.type === 'doc' && doc.content?.length === 1 && isNormalList(doc.content[0])) return doc
+  const flat: FlatTask[] = []
+  const line = (depth: number, attrs: FlatTask['attrs'], inline: JSONContent[]) =>
+    flat.push({ depth, attrs, blocks: [inline.length ? { type: 'paragraph', content: inline } : { type: 'paragraph' }] })
+
+  const addItem = (node: JSONContent, depth: number) => {
+    if (node.type === 'taskList') return node.content?.forEach(n => addItem(n, depth))
+    if (node.type !== 'taskItem') return collectLines(node).forEach(l => line(depth, undefined, l.inline))
+    let first = true
+    for (const child of node.content ?? []) {
+      if (child.type === 'taskList') {
+        child.content?.forEach(n => addItem(n, depth + 1))
+        continue
+      }
+      for (const l of collectLines(child)) {
+        // Lines that were part of a ticked item stay ticked.
+        line(depth, first ? node.attrs : node.attrs && { ...node.attrs }, l.inline)
+        first = false
+      }
+    }
+    if (first) line(depth, node.attrs, [])
+  }
+  doc.content?.forEach(n => addItem(n, 0))
+
+  // Each item at most one level deeper than the one above it.
+  let prev = -1
+  for (const f of flat) prev = f.depth = Math.min(f.depth, prev + 1)
+  return buildTasks(flat)
 }
 
 const blankTask = (t: FlatTask) => t.blocks.every(b => plainText(b).trim() === '')

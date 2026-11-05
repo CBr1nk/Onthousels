@@ -4,7 +4,7 @@ import { useRegisterSW } from 'virtual:pwa-register/react'
 import { useNotes } from '../hooks/useNotes'
 import type { Theme } from '../hooks/useTheme'
 import type { Person } from '../lib/collab'
-import { countDone, emptyDoc, isBlank, plainText, toggleTaskAt, withoutDone } from '../lib/doc'
+import { countDone, emptyDoc, isBlank, plainText, setTaskChecked, taskAt, withoutDone } from '../lib/doc'
 import { exportNotes } from '../lib/export'
 import { uuid } from '../lib/id'
 import type { Keyring } from '../lib/keyring'
@@ -109,6 +109,9 @@ export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyr
 
   const store = useNotes(user.id, keyring, say)
   const { notes, labels, friends } = store
+  // For work finishing later, after the desk has moved on.
+  const notesRef = useRef(notes)
+  notesRef.current = notes
 
   // Online saves land in a blink; only mention syncing when it's taking a while.
   const [slowSync, setSlowSync] = useState(false)
@@ -291,12 +294,45 @@ export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyr
     store.saveNote({ id, title, mode, space, pinned, content })
   }
 
+  /**
+   * Changes a checklist from the desk. For a shared one, the change goes through its live document
+   * (see lib/live.ts): saving this desk's copy outright would undo whatever a friend with it open
+   * has written since, and their next save would undo this.
+   */
+  const changeTasks = (n: Note, change: (content: NoteDraft['content']) => NoteDraft['content'] | null) => {
+    const next = change(n.content)
+    if (!next) return
+    if (!isShared(n)) return saveContent(n, next)
+    // On screen straight away; saved once it's been made in the live document.
+    store.showContent(n.id, next)
+    const saved = () => ({ title: n.title, content: n.content, mode: n.mode })
+    import('../lib/live')
+      .then(({ changeChecklist }) => changeChecklist(n.id, { shared: true, me, saved }, change))
+      .then(state => {
+        const now = notesRef.current.find(x => x.id === n.id)
+        if (!now) return
+        if (state) saveContent({ ...now, title: state.title, mode: state.mode }, state.content)
+        // Nothing to change after all (it's no longer a list, say): show it as it was.
+        else store.showContent(n.id, n.content)
+      })
+      .catch(e => {
+        console.error(e)
+        store.showContent(n.id, n.content)
+        say('That didn’t save. Try again.')
+      })
+  }
+
+  const toggleTask = (n: Note, index: number) => {
+    const task = taskAt(n.content, index)
+    if (task) changeTasks(n, content => setTaskChecked(content, index, task.text, !task.checked))
+  }
+
   const clearDone = () => {
     if (!activeTab) return
     const before = activeTab.content
     const n = countDone(before)
-    saveContent(activeTab, withoutDone(before))
-    say(`Cleared ${n} done.`, { label: 'Undo', run: () => saveContent(activeTab, before) })
+    changeTasks(activeTab, withoutDone)
+    say(`Cleared ${n} done.`, { label: 'Undo', run: () => changeTasks(activeTab, () => before) })
   }
 
   const saveFromEditor = (draft: NoteDraft) => {
@@ -341,9 +377,10 @@ export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyr
   const finishEditing = ({ draft, dirty, persisted }: CloseInfo) => {
     setEditing(null)
     // Tabs stay even when they're empty (deleting one is deliberate), so does a note with pages,
-    // and so does a friend's note (it's theirs to throw away).
+    // so does a friend's note (it's theirs to throw away), and so does one shared with friends
+    // (it's theirs too; it may only look empty for a moment, and it'd go for them as well).
     const note = notes.find(n => n.id === draft.id)
-    if (draft.pinned || pagesOf.has(draft.id) || (note && !isMine(note))) {
+    if (draft.pinned || pagesOf.has(draft.id) || (note && isShared(note))) {
       if (dirty) saveFromEditor(draft)
       return
     }
@@ -515,7 +552,7 @@ export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyr
             onRename={store.renameNote}
             onReorder={store.reorder}
             onDelete={item => removeNote(item.id, item.name, true)}
-            onToggleTask={i => activeTab && saveContent(activeTab, toggleTaskAt(activeTab.content, i))}
+            onToggleTask={i => activeTab && toggleTask(activeTab, i)}
             onClearDone={clearDone}
           />
         )}
@@ -573,7 +610,7 @@ export function Home({ user, keyring, theme, onToggleTheme }: { user: User; keyr
                 pages={pagesOf.get(n.id)?.length}
                 borrowed={!isMine(n)}
                 onOpen={() => openNote(n.id)}
-                onToggleTask={i => saveContent(n, toggleTaskAt(n.content, i))}
+                onToggleTask={i => toggleTask(n, i)}
                 onDelete={() => removeNote(n.id)}
               />
             ))}
