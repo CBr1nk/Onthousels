@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import type { JSONContent } from '@tiptap/react'
 import { withoutBlankEnd } from '../lib/doc'
+import { findUrls, openUrl } from '../lib/links'
 import { CheckIcon } from './Icons'
 
 interface Ctx {
@@ -8,8 +9,38 @@ interface Ctx {
   onToggleTask?: (index: number) => void
 }
 
+/** Text with its web addresses as links, which open without opening the note. */
+function linkify(text: string): ReactNode {
+  const urls = findUrls(text)
+  if (!urls.length) return text
+  const out: ReactNode[] = []
+  let at = 0
+  urls.forEach(({ start, end, href }, i) => {
+    if (start > at) out.push(text.slice(at, start))
+    out.push(
+      <a
+        key={i}
+        className="autolink"
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={e => {
+          e.stopPropagation()
+          e.preventDefault()
+          openUrl(href)
+        }}
+      >
+        {text.slice(start, end)}
+      </a>,
+    )
+    at = end
+  })
+  if (at < text.length) out.push(text.slice(at))
+  return out
+}
+
 function renderText(node: JSONContent, key: number): ReactNode {
-  let out: ReactNode = node.text
+  let out: ReactNode = linkify(node.text ?? '')
   for (const mark of node.marks ?? []) {
     if (mark.type === 'bold') out = <strong>{out}</strong>
     else if (mark.type === 'italic') out = <em>{out}</em>

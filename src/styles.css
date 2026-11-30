@@ -954,6 +954,16 @@ code {
   font-weight: 600;
 }
 
+/* A web address in a note, which opens when clicked or tapped */
+.prose a.autolink {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
 /* A "#tag" still being typed; it becomes a label once finished. */
 .editor-prose .tag-typing {
   font-weight: 600;
@@ -1049,6 +1059,8 @@ code {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+  /* A page sliding in mustn't make the sheet scroll sideways */
+  overflow-x: hidden;
   padding: 28px 36px 14px;
 }
 
@@ -1057,6 +1069,35 @@ code {
   flex: 1 0 auto;
   display: flex;
   flex-direction: column;
+}
+
+/* Swiping to the next or previous page slides it in from that side */
+.sheet-scroll[data-turn='next'] .sheet-body {
+  animation: turn-next 0.22s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.sheet-scroll[data-turn='prev'] .sheet-body {
+  animation: turn-prev 0.22s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+@keyframes turn-next {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+}
+
+@keyframes turn-prev {
+  from {
+    opacity: 0;
+    transform: translateX(-32px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet-scroll[data-turn] .sheet-body {
+    animation: none;
+  }
 }
 
 .sheet-body .ProseMirror {
@@ -1172,6 +1213,20 @@ code {
   align-items: center;
   height: var(--lh);
   user-select: none;
+}
+
+/* On a touchscreen the box takes taps a little wide of it too, so a near miss doesn't land in the
+   text (and bring up the keyboard) instead of ticking it */
+@media (pointer: coarse) {
+  .ProseMirror ul[data-type='taskList'] li > label {
+    position: relative;
+  }
+
+  .ProseMirror ul[data-type='taskList'] li > label::after {
+    content: '';
+    position: absolute;
+    inset: 0 -8px 0 -3px;
+  }
 }
 
 .ProseMirror ul[data-type='taskList'] li > div {

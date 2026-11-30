@@ -21,13 +21,39 @@ export const DraggableTaskItem = TaskItem.extend({
     if (!make) return null
     return props => {
       const view = make(props)
+      const li = view.dom as HTMLElement
+      const box = li.querySelector<HTMLElement>(':scope > label')
       const grip = document.createElement('span')
       grip.className = 'task-grip'
       grip.contentEditable = 'false'
       grip.setAttribute('aria-hidden', 'true')
-      ;(view.dom as HTMLElement).prepend(grip)
+      li.prepend(grip)
+
+      // Ticking an item just ticks it. Left to itself the item would put the cursor back in the
+      // note as well, which on a phone brings up the keyboard (and scrolls to wherever the cursor
+      // was) while someone is only running down the list ticking things off.
+      box?.addEventListener('mousedown', e => e.preventDefault())
+      li.addEventListener(
+        'change',
+        e => {
+          const input = e.target as HTMLInputElement
+          const { editor, getPos } = props
+          // This item's own box (not one nested under it), while the note can be edited.
+          if (input.parentElement !== box || !editor.isEditable || typeof getPos !== 'function') return
+          e.stopPropagation()
+          const pos = getPos()
+          const node = typeof pos === 'number' ? editor.state.doc.nodeAt(pos) : null
+          if (!node) return
+          editor.view.dispatch(editor.state.tr.setNodeMarkup(pos!, undefined, { ...node.attrs, checked: input.checked }))
+        },
+        // Ahead of the item's own handler, which is on the box itself.
+        true,
+      )
+
       return {
         ...view,
+        // The box is the item's to handle; the editor mustn't take a press on it as a click in the text.
+        stopEvent: (e: Event) => Boolean(box && e.target instanceof Node && box.contains(e.target)),
         // The drag marks the item it's moving with a class. Left to itself, ProseMirror would take
         // that for an edit and redraw the item, replacing the grip mid-drag and losing the pointer.
         ignoreMutation: (m: { type: string; target?: Node; attributeName?: string | null }) =>

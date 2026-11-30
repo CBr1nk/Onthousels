@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type TouchEvent } from 'react'
 import { EditorContent, useEditor, useEditorState, type Editor, type Extensions, type JSONContent } from '@tiptap/react'
 import { Placeholder } from '@tiptap/extensions'
 import { Collaboration } from '@tiptap/extension-collaboration'
@@ -22,6 +22,7 @@ import {
 } from '../lib/collab'
 import { hashId, isBlank, toChecklist, toText, withoutBlankEnd } from '../lib/doc'
 import { Hashtags, takeTagBeforeCursor } from '../lib/hashtags'
+import { AutoLinks } from '../lib/links'
 import { liveNote, type LiveOptions } from '../lib/live'
 import { bodyExtensions } from '../lib/schema'
 import { attachTaskDrag, editorDom, whenMounted } from '../lib/tasks'
@@ -55,7 +56,7 @@ function extensionsFor(mode: NoteMode, onTag: (name: string) => void, together?:
         }),
       ]
     : []
-  return [...bodyExtensions(mode, Boolean(together)), placeholder, hashtags, ...collab]
+  return [...bodyExtensions(mode, Boolean(together)), placeholder, hashtags, AutoLinks, ...collab]
 }
 
 // Pencil colours for friends' carets.
@@ -107,6 +108,10 @@ interface Props {
   onClose: (info: CloseInfo) => void
 }
 
+/** How far, and how briskly, a finger must move across a page to turn it. */
+const SWIPE_DISTANCE = 60
+const SWIPE_TIME = 700
+
 const editedFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 
 /**
@@ -138,15 +143,54 @@ export function NoteEditor(props: Props) {
     if (!onRoot && !activePage) setActiveId(initial.id)
   }, [onRoot, activePage, initial.id])
 
-  /** Leaves the open page (saving what it holds) for another. */
-  const open = (id: string) => {
+  /** Leaves the open page (saving what it holds) for another; `turn` when it was swiped to. */
+  const open = (id: string, turn: Turn = null) => {
     if (id === activeId) return
     const info = pageRef.current?.finish()
     if (info?.dirty) (onRoot ? cb.current.onSave : cb.current.onSavePage)(info.draft)
     if (onRoot && info) rootLeft.current = { draft: info.draft, dirty: false, persisted: info.persisted || info.dirty }
     setPicking(null)
+    setTurn(turn)
     setActiveId(id)
   }
+
+  // On a phone, swiping across the page turns to the next one (leftwards) or the one before.
+  const [turn, setTurn] = useState<Turn>(null)
+  const swipe = useRef<{ x: number; y: number; at: number } | null>(null)
+  const swipeStart = (e: TouchEvent) => {
+    const t = e.touches[0]
+    const target = e.target as HTMLElement
+    // Not a grip being dragged, the strip of tabs being scrolled, or a picker in use.
+    const ok = pages.length > 0 && e.touches.length === 1 && !target.closest('.task-grip, .sheet-pages, .popover')
+    swipe.current = ok ? { x: t.clientX, y: t.clientY, at: e.timeStamp } : null
+  }
+  const swipeEnd = (e: TouchEvent) => {
+    const s = swipe.current
+    swipe.current = null
+    if (!s || picking) return
+    const t = e.changedTouches[0]
+    const dx = t.clientX - s.x
+    const dy = t.clientY - s.y
+    // Mostly sideways, far enough, and quick: not a scroll, or a slow drag across some text.
+    if (Math.abs(dx) < SWIPE_DISTANCE || Math.abs(dx) < Math.abs(dy) * 2 || e.timeStamp - s.at > SWIPE_TIME) return
+    if (!window.getSelection()?.isCollapsed) return
+    const order = [initial.id, ...pages.map(p => p.id)]
+    const next = order[order.indexOf(activeId) + (dx < 0 ? 1 : -1)]
+    if (next) open(next, dx < 0 ? 'next' : 'prev')
+  }
+
+  // Keep the open page's tab in view along the strip (it may have been swiped to).
+  const stripRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const strip = stripRef.current
+    const tab = strip?.querySelector<HTMLElement>('[aria-selected="true"]')
+    if (!strip || !tab) return
+    const left = tab.getBoundingClientRect().left - strip.getBoundingClientRect().left + strip.scrollLeft
+    if (left < strip.scrollLeft) strip.scrollTo({ left: left - 12, behavior: 'smooth' })
+    else if (left + tab.offsetWidth > strip.scrollLeft + strip.clientWidth) {
+      strip.scrollTo({ left: left + tab.offsetWidth - strip.clientWidth + 12, behavior: 'smooth' })
+    }
+  }, [activeId])
 
   const close = () => {
     const info = pageRef.current?.finish()
@@ -225,7 +269,7 @@ export function NoteEditor(props: Props) {
 
   const strip = pages.length > 0 && (
     <div className="sheet-pages">
-      <div className="pinned-tabs" role="tablist" aria-label="Pages">
+      <div className="pinned-tabs" role="tablist" aria-label="Pages" ref={stripRef}>
         <button type="button" role="tab" className="pinned-tab" aria-selected={onRoot} onClick={() => open(initial.id)}>
           Overview
         </button>
@@ -305,6 +349,13 @@ export function NoteEditor(props: Props) {
       <div className="sheet paper tone-0" ref={sheetRef} tabIndex={-1}>
         <div
           className="sheet-scroll"
+          data-turn={turn ?? undefined}
+          onTouchStart={swipeStart}
+          onTouchMove={e => {
+            if (e.touches.length > 1) swipe.current = null
+          }}
+          onTouchEnd={swipeEnd}
+          onTouchCancel={() => (swipe.current = null)}
           onClick={e => {
             if (!editor || !ready || (e.target as HTMLElement).closest('button, input, a, form, .popover, .ProseMirror')) return
             // A selection dragged out past the text ends here too; leave it be.
@@ -492,6 +543,9 @@ export function NoteEditor(props: Props) {
     </dialog>
   )
 }
+
+/** Which way the open page was last turned by a swipe, for it to slide in from that side. */
+type Turn = 'next' | 'prev' | null
 
 /** What the sheet's toolbar needs from the open page. */
 interface PageView {
